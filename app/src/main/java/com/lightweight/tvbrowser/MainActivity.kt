@@ -46,6 +46,7 @@ import java.io.ByteArrayInputStream
 import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -105,20 +106,22 @@ class MainActivity : Activity() {
     private var moveRight = false
     private var holdTimeMs = 0f
     private var edgeHoldMs = 0f
-    private var scrollAccY = 0f
-    private var smoothScrollRemaining = 0f
+    private var smoothScrollRemaining = 0f // in AXIS_VSCROLL units (+ up, - down)
     private var lastFrameNanos = 0L
     private var isLoopRunning = false
     private var isCursorVisible = true
     private var isHoverActive = false
     private var lastHoverTime = 0L
-    private var lastInnerScrollTime = 0L
+    private var sawDpadRepeat = false
+    private var lastDpadRepeatMs = 0L
     private var backLongPressHandled = false
     private var lastBackExitPress = 0L
     private var sleepEndTimeMs = 0L
-    private var pendingClickUp: Runnable? = null
 
-    // Reused input objects to prevent GC pauses
+    // Reused coordinate buffers and MotionEvent arrays (zero per-frame GC)
+    private val rootLoc = IntArray(2)
+    private val targetLoc = IntArray(2)
+
     private val hoverProps = arrayOf(
         MotionEvent.PointerProperties().apply {
             id = 0
@@ -128,7 +131,13 @@ class MainActivity : Activity() {
     private val hoverCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             pressure = 0f
-            size = 1f
+            size = 0f
+        }
+    )
+    private val scrollCoords = arrayOf(
+        MotionEvent.PointerCoords().apply {
+            pressure = 0f
+            size = 0f
         }
     )
     private val touchProps = arrayOf(
@@ -140,7 +149,11 @@ class MainActivity : Activity() {
     private val touchCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             pressure = 1f
-            size = 1f
+            size = 0f
+            touchMajor = 0f
+            touchMinor = 0f
+            toolMajor = 0f
+            toolMinor = 0f
         }
     )
 
@@ -172,6 +185,11 @@ class MainActivity : Activity() {
         clearHover()
     }
 
+    private val resetCursorPulseRunnable = Runnable {
+        cursorView.scaleX = 1f
+        cursorView.scaleY = 1f
+    }
+
     private val sleepRunnable = Runnable {
         sleepEndTimeMs = 0L
         runJs("(function(){var v=document.querySelector('video');if(v&&!v.paused)v.pause();})();")
@@ -195,55 +213,67 @@ class MainActivity : Activity() {
             var keepRunning = false
 
             if (moveUp || moveDown || moveLeft || moveRight) {
-                keepRunning = true
-                val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-                val maxH = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-                val speedMult = when (pointerSpeedMode) {
-                    0 -> 0.65f
-                    2 -> 1.4f
-                    else -> 1.0f
-                }
-
-                holdTimeMs += dtMs
-                val t = (holdTimeMs / 360f).coerceIn(0f, 1f)
-                val eased = t * t * (3f - 2f * t)
-                val step = ((5f + 20f * eased) * speedMult) * dtScale
-
-                var atEdgeDir = 0
-                if (moveUp) {
-                    cursorY = (cursorY - step).coerceAtLeast(0f)
-                    if (fullscreenVideoView == null && cursorY <= maxH * 0.04f) atEdgeDir = -1
-                }
-                if (moveDown) {
-                    cursorY = (cursorY + step).coerceAtMost(maxH)
-                    if (fullscreenVideoView == null && cursorY >= maxH * 0.96f) atEdgeDir = 1
-                }
-                if (moveLeft) {
-                    cursorX = (cursorX - step).coerceAtLeast(0f)
-                }
-                if (moveRight) {
-                    cursorX = (cursorX + step).coerceAtMost(maxW)
-                }
-
-                positionCursor()
-
-                if (atEdgeDir != 0) {
-                    edgeHoldMs += dtMs
-                    if (edgeHoldMs >= 180f) {
-                        scrollAccY += (atEdgeDir * 24f * speedMult) * dtScale
-                        val dy = scrollAccY.toInt()
-                        if (dy != 0) {
-                            scrollAccY -= dy
-                            scrollPage(dy)
-                        }
-                    }
-                } else {
+                val nowMs = SystemClock.uptimeMillis()
+                // Safety watchdog if a Bluetooth/IR remote drops an ACTION_UP event
+                if (sawDpadRepeat && nowMs - lastDpadRepeatMs > 300L) {
+                    moveUp = false
+                    moveDown = false
+                    moveLeft = false
+                    moveRight = false
+                    holdTimeMs = 0f
                     edgeHoldMs = 0f
-                    scrollAccY = 0f
-                    if (fullscreenVideoView != null) {
-                        val now = SystemClock.uptimeMillis()
-                        if (now - lastHoverTime >= 50L) {
-                            lastHoverTime = now
+                    sawDpadRepeat = false
+                    if (isCursorVisible) sendHoverMove(cursorX, cursorY)
+                    handler.postDelayed(hideCursorRunnable, 5000L)
+                } else {
+                    keepRunning = true
+                    val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+                    val maxH = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+                    val speedMult = when (pointerSpeedMode) {
+                        0 -> 0.65f
+                        2 -> 1.35f
+                        else -> 1.0f
+                    }
+
+                    holdTimeMs += dtMs
+                    // Crisp low speed for short nudges, smooth ramp without overshoot on release
+                    val step = if (holdTimeMs < 140f) {
+                        4.5f * speedMult * dtScale
+                    } else {
+                        val t = ((holdTimeMs - 140f) / 380f).coerceIn(0f, 1f)
+                        val eased = t * t * (3f - 2f * t)
+                        (4.5f + 13.5f * eased) * speedMult * dtScale
+                    }
+
+                    var atEdgeDir = 0
+                    if (moveUp) {
+                        cursorY = (cursorY - step).coerceAtLeast(0f)
+                        if (fullscreenVideoView == null && cursorY <= 2f) atEdgeDir = -1
+                    }
+                    if (moveDown) {
+                        cursorY = (cursorY + step).coerceAtMost(maxH)
+                        if (fullscreenVideoView == null && cursorY >= maxH - 2f) atEdgeDir = 1
+                    }
+                    if (moveLeft) {
+                        cursorX = (cursorX - step).coerceAtLeast(0f)
+                    }
+                    if (moveRight) {
+                        cursorX = (cursorX + step).coerceAtMost(maxW)
+                    }
+
+                    positionCursor()
+
+                    // Scroll only when pinned against the very top/bottom edge for 200ms
+                    if (atEdgeDir != 0) {
+                        edgeHoldMs += dtMs
+                        if (edgeHoldMs >= 200f) {
+                            val vScroll = (-atEdgeDir * 0.16f * speedMult) * dtScale
+                            dispatchMouseScroll(vScroll)
+                        }
+                    } else {
+                        edgeHoldMs = 0f
+                        if (fullscreenVideoView != null && nowMs - lastHoverTime >= 50L) {
+                            lastHoverTime = nowMs
                             sendHoverMove(cursorX, cursorY)
                         }
                     }
@@ -251,17 +281,14 @@ class MainActivity : Activity() {
             } else {
                 holdTimeMs = 0f
                 edgeHoldMs = 0f
-                scrollAccY = 0f
             }
 
-            if (abs(smoothScrollRemaining) > 1.5f) {
+            // Smooth momentum scroll for Channel/Page keys via native mouse wheel events
+            if (abs(smoothScrollRemaining) > 0.04f) {
                 keepRunning = true
-                val slice = smoothScrollRemaining * (0.28f * dtScale).coerceAtMost(0.6f)
-                val stepInt = slice.roundToInt().let {
-                    if (it == 0) if (smoothScrollRemaining > 0f) 1 else -1 else it
-                }
-                smoothScrollRemaining -= stepInt
-                scrollPage(stepInt)
+                val slice = smoothScrollRemaining * (0.3f * dtScale).coerceAtMost(0.6f)
+                smoothScrollRemaining -= slice
+                dispatchMouseScroll(slice)
             } else {
                 smoothScrollRemaining = 0f
             }
@@ -368,6 +395,14 @@ class MainActivity : Activity() {
         loadTargetUrl(initialTarget)
     }
 
+    private fun runBg(task: () -> Unit) {
+        if (bgExecutor.isShutdown) return
+        try {
+            bgExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+        }
+    }
+
     private fun lockWebViewFocus() {
         isTypingMode = false
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
@@ -391,7 +426,7 @@ class MainActivity : Activity() {
 
     private fun preResolveDnsAsync(url: String) {
         val host = Uri.parse(url).host ?: return
-        bgExecutor.execute {
+        runBg {
             try {
                 InetAddress.getByName(host)
             } catch (_: Exception) {
@@ -441,7 +476,7 @@ class MainActivity : Activity() {
         k2: String,
         snapshot: List<Pair<String, String>>
     ) {
-        bgExecutor.execute {
+        runBg {
             val arr = JSONArray()
             for (pair in snapshot) {
                 arr.put(JSONObject().apply {
@@ -536,8 +571,7 @@ class MainActivity : Activity() {
         WebResourceResponse("text/plain", "utf-8", 204, "No Content", blockedHeaders, ByteArrayInputStream(emptyBytes))
 
     private fun isFastMediaPath(path: String): Boolean {
-        val len = path.length
-        if (len < 4) return false
+        if (path.length < 4) return false
         return path.endsWith(".ts", true) ||
             path.endsWith(".m4s", true) ||
             path.endsWith(".m3u8", true) ||
@@ -556,7 +590,6 @@ class MainActivity : Activity() {
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
-            // Keep WebView out of Android TV D-pad focus unless typing in a search box
             isFocusable = false
             isFocusableInTouchMode = false
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
@@ -911,6 +944,7 @@ class MainActivity : Activity() {
     }
 
     private fun runJs(script: String) {
+        if (isFinishing || isDestroyed) return
         try {
             webView.evaluateJavascript(script, null)
         } catch (_: Exception) {
@@ -923,10 +957,11 @@ class MainActivity : Activity() {
             2 -> "fill"
             else -> "contain"
         }
+        val baseCss = "html,body,*{touch-action:manipulation!important;overflow-anchor:none!important}html,body{scroll-behavior:auto!important}"
         val gpuCss = if (isLowRam) {
-            "html,body{scroll-behavior:auto!important}*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important}"
+            "*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important}"
         } else {
-            "html,body{scroll-behavior:auto!important}*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}"
+            "*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}"
         }
         val adCss = if (adBlockEnabled) {
             """iframe[src*="ads"],div[id*="ad-"],div[class*="ad-"],.adsbox{display:none!important}"""
@@ -941,7 +976,7 @@ class MainActivity : Activity() {
                     s.id = 'tv-opt-style';
                     document.head.appendChild(s);
                 }
-                s.textContent = '$gpuCss$adCss video{object-fit:$fitCss!important}';
+                s.textContent = '$baseCss$gpuCss$adCss video{object-fit:$fitCss!important}';
                 window.open = function() { return null; };
                 try {
                     navigator.sendBeacon = function() { return true; };
@@ -964,7 +999,7 @@ class MainActivity : Activity() {
                         }
                     }, true);
                     document.addEventListener('keydown', function(e) {
-                        if ((e.key === 'Enter' || e.key === ' ') && !isEditable(e.target)) {
+                        if (e.key === 'Enter' && !isEditable(e.target)) {
                             e.preventDefault();
                             e.stopPropagation();
                         }
@@ -1104,6 +1139,7 @@ class MainActivity : Activity() {
             })();
         """.trimIndent()
         webView.evaluateJavascript(js) { found ->
+            if (isFinishing || isDestroyed) return@evaluateJavascript
             if (found == "true") {
                 enableWebViewTypingFocus()
             } else {
@@ -1446,11 +1482,21 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // --- Hardware Pointer, Hover, Touch & Scroll Helpers ---
+    // --- Hardware Pointer, Native Mouse Scroll, Hover & Instant Click Helpers ---
 
     private fun positionCursor() {
         cursorView.translationX = cursorX - cursorView.pad
         cursorView.translationY = cursorY - cursorView.pad
+    }
+
+    private fun toLocalCoords(targetView: View, x: Float, y: Float): Pair<Float, Float> {
+        rootLayout.getLocationInWindow(rootLoc)
+        targetView.getLocationInWindow(targetLoc)
+        val maxX = (targetView.width - 1).coerceAtLeast(0).toFloat()
+        val maxY = (targetView.height - 1).coerceAtLeast(0).toFloat()
+        val lx = (x + rootLoc[0] - targetLoc[0]).coerceIn(0f, maxX)
+        val ly = (y + rootLoc[1] - targetLoc[1]).coerceIn(0f, maxY)
+        return lx to ly
     }
 
     private fun ensureMotionLoopRunning() {
@@ -1468,8 +1514,8 @@ class MainActivity : Activity() {
         moveRight = false
         holdTimeMs = 0f
         edgeHoldMs = 0f
-        scrollAccY = 0f
         smoothScrollRemaining = 0f
+        sawDpadRepeat = false
         if (isLoopRunning) {
             isLoopRunning = false
             choreographer.removeFrameCallback(frameCallback)
@@ -1482,9 +1528,10 @@ class MainActivity : Activity() {
 
     private fun dispatchHover(action: Int, x: Float, y: Float) {
         val targetView = fullscreenVideoView ?: webView
+        val (lx, ly) = toLocalCoords(targetView, x, y)
         val now = SystemClock.uptimeMillis()
-        hoverCoords[0].x = x
-        hoverCoords[0].y = y
+        hoverCoords[0].x = lx
+        hoverCoords[0].y = ly
         val event = MotionEvent.obtain(
             now, now, action, 1, hoverProps, hoverCoords,
             0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
@@ -1496,16 +1543,38 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dispatchMouseScroll(vScroll: Float) {
+        if (vScroll == 0f) return
+        val targetView = fullscreenVideoView ?: webView
+        val (lx, ly) = toLocalCoords(targetView, cursorX, cursorY)
+        val now = SystemClock.uptimeMillis()
+        scrollCoords[0].x = lx
+        scrollCoords[0].y = ly
+        scrollCoords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+        val event = MotionEvent.obtain(
+            now, now, MotionEvent.ACTION_SCROLL, 1, hoverProps, scrollCoords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
+        )
+        val handled = try {
+            targetView.dispatchGenericMotionEvent(event)
+        } finally {
+            event.recycle()
+        }
+        if (!handled && fullscreenVideoView == null) {
+            webView.scrollBy(0, (-vScroll * 64f).roundToInt())
+        }
+    }
+
     private fun dispatchTouch(
         targetView: View,
         action: Int,
         downTime: Long,
         eventTime: Long,
-        x: Float,
-        y: Float
+        localX: Float,
+        localY: Float
     ) {
-        touchCoords[0].x = x
-        touchCoords[0].y = y
+        touchCoords[0].x = localX
+        touchCoords[0].y = localY
         touchCoords[0].pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
         val event = MotionEvent.obtain(
             downTime, eventTime, action, 1, touchProps, touchCoords,
@@ -1552,23 +1621,6 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun scrollPage(deltaY: Int) {
-        val prevY = webView.scrollY
-        webView.scrollBy(0, deltaY)
-        val now = SystemClock.uptimeMillis()
-        if (webView.scrollY == prevY && now - lastInnerScrollTime > 180L) {
-            lastInnerScrollTime = now
-            val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-            val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-            val rx = cursorX / w
-            val ry = cursorY / h
-            val jsDelta = deltaY * 3
-            runJs(
-                "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
-            )
-        }
-    }
-
     private fun togglePlayPause() {
         runJs("(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})();")
     }
@@ -1578,7 +1630,7 @@ class MainActivity : Activity() {
     }
 
     private fun flushCookiesAsync() {
-        bgExecutor.execute {
+        runBg {
             try {
                 CookieManager.getInstance().flush()
             } catch (_: Exception) {
@@ -1624,14 +1676,14 @@ class MainActivity : Activity() {
 
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining - 320f).coerceAtLeast(-1200f)
+                smoothScrollRemaining = (smoothScrollRemaining + 3.0f).coerceAtMost(10.0f)
                 ensureMotionLoopRunning()
             }
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining + 320f).coerceAtMost(1200f)
+                smoothScrollRemaining = (smoothScrollRemaining - 3.0f).coerceAtLeast(-10.0f)
                 ensureMotionLoopRunning()
             }
             return true
@@ -1706,6 +1758,10 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
                 if (event.action == KeyEvent.ACTION_DOWN) {
+                    if (event.repeatCount > 0) {
+                        sawDpadRepeat = true
+                        lastDpadRepeatMs = SystemClock.uptimeMillis()
+                    }
                     when (keyCode) {
                         KeyEvent.KEYCODE_DPAD_UP -> moveUp = true
                         KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = true
@@ -1724,7 +1780,7 @@ class MainActivity : Activity() {
                     if (!moveUp && !moveDown && !moveLeft && !moveRight) {
                         holdTimeMs = 0f
                         edgeHoldMs = 0f
-                        scrollAccY = 0f
+                        sawDpadRepeat = false
                         if (isCursorVisible) sendHoverMove(cursorX, cursorY)
                         handler.postDelayed(hideCursorRunnable, 5000L)
                     }
@@ -1744,7 +1800,7 @@ class MainActivity : Activity() {
                 }
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                     showCursor()
-                    simulateTouchClick(cursorX, cursorY)
+                    simulateInstantClick(cursorX, cursorY)
                 }
                 return true
             }
@@ -1753,47 +1809,41 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun simulateTouchClick(x: Float, y: Float) {
-        smoothScrollRemaining = 0f
-        scrollAccY = 0f
-        pendingClickUp?.let { handler.removeCallbacks(it) }
+    private fun simulateInstantClick(x: Float, y: Float) {
+        // Freeze any cursor drift or scroll momentum immediately on press
+        stopMotionLoop(sendFinalHover = false)
 
         val targetView = fullscreenVideoView ?: webView
+        val (lx, ly) = toLocalCoords(targetView, x, y)
+        val now = SystemClock.uptimeMillis()
+        val downTime = now - 8L
+
+        // Tip-locked visual click pulse (pivot is at the exact arrow tip)
+        handler.removeCallbacks(resetCursorPulseRunnable)
+        cursorView.scaleX = 0.86f
+        cursorView.scaleY = 0.86f
+        handler.postDelayed(resetCursorPulseRunnable, 70L)
+
+        // Instant synchronous pinpoint tap (0px touch radius, 0ms wait)
+        dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, lx, ly)
+        dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, now, lx, ly)
+
         if (fullscreenVideoView == null) {
-            clearHover()
-        }
-
-        val downTime = SystemClock.uptimeMillis()
-        cursorView.scaleX = 0.82f
-        cursorView.scaleY = 0.82f
-
-        dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, x, y)
-
-        val upTask = Runnable {
-            pendingClickUp = null
-            cursorView.scaleX = 1f
-            cursorView.scaleY = 1f
-            val upTime = SystemClock.uptimeMillis()
-            dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, upTime, x, y)
-
-            if (fullscreenVideoView == null) {
-                val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-                val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-                val rx = x / w
-                val ry = y / h
-                webView.evaluateJavascript(
-                    "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable)){e.focus();return true;}return false;})();"
-                ) { result ->
-                    if (result == "true") {
-                        enableWebViewTypingFocus()
-                    } else if (isTypingMode) {
-                        lockWebViewFocus()
-                    }
+            val w = (targetView.width.takeIf { it > 0 } ?: 1280).toFloat()
+            val h = (targetView.height.takeIf { it > 0 } ?: 720).toFloat()
+            val rx = lx / w
+            val ry = ly / h
+            webView.evaluateJavascript(
+                "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable)){e.focus();return true;}return false;})();"
+            ) { result ->
+                if (isFinishing || isDestroyed) return@evaluateJavascript
+                if (result == "true") {
+                    enableWebViewTypingFocus()
+                } else if (isTypingMode) {
+                    lockWebViewFocus()
                 }
             }
         }
-        pendingClickUp = upTask
-        handler.postDelayed(upTask, 45L)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1808,8 +1858,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
-        pendingClickUp?.let { handler.removeCallbacks(it) }
-        pendingClickUp = null
+        handler.removeCallbacks(resetCursorPulseRunnable)
         cursorView.scaleX = 1f
         cursorView.scaleY = 1f
         stopMotionLoop(sendFinalHover = false)
@@ -1839,12 +1888,11 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        pendingClickUp?.let { handler.removeCallbacks(it) }
-        pendingClickUp = null
-        stopMotionLoop(sendFinalHover = false)
-        clearHover()
+        handler.removeCallbacks(resetCursorPulseRunnable)
         handler.removeCallbacks(hideCursorRunnable)
         handler.removeCallbacks(sleepRunnable)
+        stopMotionLoop(sendFinalHover = false)
+        clearHover()
         flushCookiesAsync()
         bgExecutor.shutdown()
         try {
@@ -1863,6 +1911,12 @@ class MainActivity : Activity() {
         val pad = 3f * scale
         val viewW = (24f * scale).roundToInt()
         val viewH = (34f * scale).roundToInt()
+
+        init {
+            // Lock scale pivot to the exact tip of the arrow so pulsing never shifts aim
+            pivotX = pad
+            pivotY = pad
+        }
 
         private val arrowPath = Path().apply {
             moveTo(pad, pad)
