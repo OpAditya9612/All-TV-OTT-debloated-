@@ -7,15 +7,21 @@ import android.app.AlertDialog
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.SharedPreferences
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Choreographer
@@ -29,6 +35,8 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -47,7 +55,7 @@ import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
-import kotlin.math.abs
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
@@ -62,19 +70,31 @@ class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
     private lateinit var choreographer: Choreographer
 
-    private val bgExecutor = Executors.newSingleThreadExecutor()
+    // Low-priority background worker so disk/DNS tasks never preempt UI or video decoding
+    private val bgExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            runnable.run()
+        }, "tv-bg").apply { isDaemon = true }
+    }
     private val handler = Handler(Looper.getMainLooper())
+    private val blockedCount = AtomicInteger(0)
 
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var fullscreenVideoView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
     private val defaultHomeUrl = "https://theogpiratebot.online/"
     private val emptyBytes = ByteArray(0)
     private val blockedHeaders = mapOf("Cache-Control" to "public, max-age=86400")
+    private val privacyHeaders = mapOf("DNT" to "1", "Sec-GPC" to "1")
 
     private var homeUrl = defaultHomeUrl
     private var activeRootDomain = "theogpiratebot.online"
     private var lastKnownUrl = defaultHomeUrl
+    private var lastPersistedUrl = ""
     private var lastSavedHistoryUrl = ""
     private var lastSavedHistoryTitle = ""
     private var isLowRam = true
@@ -85,11 +105,13 @@ class MainActivity : Activity() {
     private val favoritesList = ArrayList<Pair<String, String>>(42)
     private val customSitesList = ArrayList<Pair<String, String>>(16)
     private val allowedRootDomains = ConcurrentHashMap.newKeySet<String>()
-    private val hostVerdictCache = ConcurrentHashMap<String, Boolean>(128)
+    private val hostVerdictCache = ConcurrentHashMap<String, Boolean>(256)
 
     // User preferences
     @Volatile
     private var adBlockEnabled = true
+    private var blockThirdPartyCookies = true
+    private var ultraSmoothCss = true
     private var pointerSpeedMode = 1 // 0 = Slow, 1 = Normal, 2 = Fast
     private var dimmerLevel = 0      // 0 = Off, 1 = 20%, 2 = 40%, 3 = 60%
     private var warmFilter = false
@@ -97,7 +119,15 @@ class MainActivity : Activity() {
     private var videoFitMode = 0     // 0 = contain, 1 = cover, 2 = fill
     private var playbackSpeed = 1.0f
 
-    // VSYNC-locked pointer and scroll state
+    // Cached view coordinates (zero per-frame allocations or IPC lookups)
+    private val rootLoc = IntArray(2)
+    private val targetLoc = IntArray(2)
+    private var targetOffsetX = 0f
+    private var targetOffsetY = 0f
+    private var targetMaxX = 1279f
+    private var targetMaxY = 719f
+
+    // VSYNC-locked pointer state
     private var cursorX = 640f
     private var cursorY = 360f
     private var moveUp = false
@@ -106,7 +136,7 @@ class MainActivity : Activity() {
     private var moveRight = false
     private var holdTimeMs = 0f
     private var edgeHoldMs = 0f
-    private var smoothScrollRemaining = 0f // in AXIS_VSCROLL units (+ up, - down)
+    private var lastEdgeScrollMs = 0L
     private var lastFrameNanos = 0L
     private var isLoopRunning = false
     private var isCursorVisible = true
@@ -118,10 +148,7 @@ class MainActivity : Activity() {
     private var lastBackExitPress = 0L
     private var sleepEndTimeMs = 0L
 
-    // Reused coordinate buffers and MotionEvent arrays (zero per-frame GC)
-    private val rootLoc = IntArray(2)
-    private val targetLoc = IntArray(2)
-
+    // Reused MotionEvent arrays (zero per-frame GC)
     private val hoverProps = arrayOf(
         MotionEvent.PointerProperties().apply {
             id = 0
@@ -157,26 +184,58 @@ class MainActivity : Activity() {
         }
     )
 
+    private val trackingParams = hashSetOf(
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+        "fbclid", "gclid", "dclid", "msclkid", "yclid", "twclid",
+        "mc_cid", "mc_eid", "_ga", "_gl", "igshid", "si", "ref_src", "spm"
+    )
+
+    private val blockedPathTokens = arrayOf(
+        "/popunder", "/pagead/", "/ads.js", "popads", "/prebid", "/doubleclick",
+        "/gtag/js", "/gtm.js", "/fbevents.js", "/analytics.js", "/ga.js",
+        "/matomo.js", "/piwik.js", "/telemetry", "/beacon", "/pixel.gif",
+        "/pixel.png", "/1x1.gif", "/adserver", "/adsystem"
+    )
+
     private val blockedHosts = hashSetOf(
+        // Google, Meta, Social & Search trackers
         "doubleclick.net", "googlesyndication.com", "google-analytics.com",
         "googletagmanager.com", "googleadservices.com", "adservice.google.com",
-        "popads.net", "popcash.net", "propellerads.com", "adsterra.com",
-        "exoclick.com", "juicyads.com", "clickadu.com", "hilltopads.net",
-        "mc.yandex.ru", "facebook.net", "connect.facebook.net",
-        "scorecardresearch.com", "outbrain.com", "taboola.com", "adnxs.com",
-        "rubiconproject.com", "pubmatic.com", "openx.net", "criteo.com",
-        "histats.com", "acscdn.com", "usrpubtrk.com", "trafficjunky.net",
-        "tsyndicate.com", "bidgear.com", "galaksion.com", "evadav.com",
-        "pushground.com", "richpush.co", "monetag.com", "a-ads.com",
-        "onclickalgo.com", "onclkds.com", "alwingulla.com", "plugrush.com",
-        "hotjar.com", "clarity.ms", "mixpanel.com", "sentry.io",
-        "cloudflareinsights.com", "disqus.com", "addthis.com", "sharethis.com",
-        "coinhive.com", "coin-hive.com", "authedmine.com", "cryptoloot.pro",
-        "jsecoin.com", "admaven.com", "adcash.com", "bidvertiser.com",
-        "mgid.com", "revcontent.com", "propellerclick.com", "ero-advertising.com",
-        "juicyads.in", "pushame.com", "notifpush.com", "adspyglass.com",
-        "quantserve.com", "amazon-adsystem.com", "adsrvr.org", "casalemedia.com",
-        "smartadserver.com", "yieldmo.com", "spotxchange.com", "teads.tv"
+        "pagead2.googlesyndication.com", "app-measurement.com", "firebaseinstallations.googleapis.com",
+        "firebaselogging-pa.googleapis.com", "facebook.net", "connect.facebook.net",
+        "pixel.facebook.com", "analytics.tiktok.com", "ads-twitter.com", "analytics.twitter.com",
+        "ct.pinterest.com", "snap.licdn.com", "px.ads.linkedin.com", "sc-static.net",
+        "tr.snapchat.com", "bat.bing.com", "events.reddit.com", "alb.reddit.com",
+        // Analytics, telemetry, session replay, chat widgets & fingerprinting
+        "mc.yandex.ru", "hotjar.com", "hotjar.io", "clarity.ms", "mixpanel.com",
+        "amplitude.com", "segment.io", "segment.com", "heapanalytics.com", "posthog.com",
+        "fullstory.com", "logrocket.com", "lr-ingest.io", "mouseflow.com", "crazyegg.com",
+        "luckyorange.com", "sentry.io", "bugsnag.com", "datadoghq.com", "browser-intake-datadoghq.com",
+        "nr-data.net", "bam.nr-data.net", "newrelic.com", "rollbar.com", "raygun.io",
+        "cloudflareinsights.com", "scorecardresearch.com", "comscore.com", "quantserve.com",
+        "chartbeat.com", "chartbeat.net", "parsely.com", "histats.com", "statcounter.com",
+        "liveinternet.ru", "fpjs.io", "fingerprintjs.com", "permutive.com", "lotame.com",
+        "bluekai.com", "krxd.net", "tapad.com", "rlcdn.com", "branch.io", "adjust.com",
+        "appsflyer.com", "kochava.com", "onesignal.com", "pushwoosh.com", "clevertap.com",
+        "braze.com", "intercom.io", "intercomcdn.com", "disqus.com", "addthis.com",
+        "sharethis.com", "tawk.to", "crisp.chat", "livechatinc.com", "chatbro.com",
+        // Programmatic ad exchanges & native widgets
+        "outbrain.com", "taboola.com", "mgid.com", "revcontent.com", "zemanta.com",
+        "adnxs.com", "rubiconproject.com", "pubmatic.com", "openx.net", "criteo.com",
+        "criteo.net", "adroll.com", "rtbhouse.com", "amazon-adsystem.com", "adsrvr.org",
+        "casalemedia.com", "smartadserver.com", "yieldmo.com", "spotxchange.com", "teads.tv",
+        "3lift.com", "sharethrough.com", "media.net", "lijit.com", "indexww.com",
+        "advertising.com", "bidswitch.net", "pub.network", "adform.net", "serving-sys.com",
+        // Popunders, push-ads, streaming spam & cryptominers
+        "popads.net", "popcash.net", "propellerads.com", "propellerclick.com",
+        "adsterra.com", "exoclick.com", "juicyads.com", "juicyads.in", "clickadu.com",
+        "hilltopads.net", "acscdn.com", "usrpubtrk.com", "trafficjunky.net",
+        "trafficstars.com", "tsyndicate.com", "bidgear.com", "galaksion.com",
+        "evadav.com", "pushground.com", "richpush.co", "pushame.com", "notifpush.com",
+        "monetag.com", "a-ads.com", "onclickalgo.com", "onclkds.com", "alwingulla.com",
+        "plugrush.com", "admaven.com", "adcash.com", "bidvertiser.com",
+        "ero-advertising.com", "adspyglass.com", "coinhive.com", "coin-hive.com",
+        "authedmine.com", "cryptoloot.pro", "jsecoin.com"
     )
 
     private val hideCursorRunnable = Runnable {
@@ -188,6 +247,16 @@ class MainActivity : Activity() {
     private val resetCursorPulseRunnable = Runnable {
         cursorView.scaleX = 1f
         cursorView.scaleY = 1f
+    }
+
+    // Hover link prefetcher: preloads same-origin movie pages while you aim before pressing OK
+    private val prefetchRunnable = Runnable {
+        if (fullscreenVideoView != null || !isCursorVisible || isFinishing || isDestroyed) return@Runnable
+        val w = (targetMaxX + 1f).coerceAtLeast(1f)
+        val h = (targetMaxY + 1f).coerceAtLeast(1f)
+        val rx = ((cursorX - targetOffsetX).coerceIn(0f, targetMaxX)) / w
+        val ry = ((cursorY - targetOffsetY).coerceIn(0f, targetMaxY)) / h
+        runJs("if(window._tvPrefetch)window._tvPrefetch($rx,$ry);")
     }
 
     private val sleepRunnable = Runnable {
@@ -202,6 +271,14 @@ class MainActivity : Activity() {
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
+            if (!moveUp && !moveDown && !moveLeft && !moveRight) {
+                isLoopRunning = false
+                lastFrameNanos = 0L
+                holdTimeMs = 0f
+                edgeHoldMs = 0f
+                return
+            }
+
             val dtMs = if (lastFrameNanos == 0L) {
                 16.67f
             } else {
@@ -209,96 +286,74 @@ class MainActivity : Activity() {
             }
             lastFrameNanos = frameTimeNanos
             val dtScale = dtMs / 16.67f
+            val nowMs = SystemClock.uptimeMillis()
 
-            var keepRunning = false
-
-            if (moveUp || moveDown || moveLeft || moveRight) {
-                val nowMs = SystemClock.uptimeMillis()
-                // Safety watchdog if a Bluetooth/IR remote drops an ACTION_UP event
-                if (sawDpadRepeat && nowMs - lastDpadRepeatMs > 300L) {
-                    moveUp = false
-                    moveDown = false
-                    moveLeft = false
-                    moveRight = false
-                    holdTimeMs = 0f
-                    edgeHoldMs = 0f
-                    sawDpadRepeat = false
-                    if (isCursorVisible) sendHoverMove(cursorX, cursorY)
-                    handler.postDelayed(hideCursorRunnable, 5000L)
-                } else {
-                    keepRunning = true
-                    val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-                    val maxH = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-                    val speedMult = when (pointerSpeedMode) {
-                        0 -> 0.65f
-                        2 -> 1.35f
-                        else -> 1.0f
-                    }
-
-                    holdTimeMs += dtMs
-                    // Crisp low speed for short nudges, smooth ramp without overshoot on release
-                    val step = if (holdTimeMs < 140f) {
-                        4.5f * speedMult * dtScale
-                    } else {
-                        val t = ((holdTimeMs - 140f) / 380f).coerceIn(0f, 1f)
-                        val eased = t * t * (3f - 2f * t)
-                        (4.5f + 13.5f * eased) * speedMult * dtScale
-                    }
-
-                    var atEdgeDir = 0
-                    if (moveUp) {
-                        cursorY = (cursorY - step).coerceAtLeast(0f)
-                        if (fullscreenVideoView == null && cursorY <= 2f) atEdgeDir = -1
-                    }
-                    if (moveDown) {
-                        cursorY = (cursorY + step).coerceAtMost(maxH)
-                        if (fullscreenVideoView == null && cursorY >= maxH - 2f) atEdgeDir = 1
-                    }
-                    if (moveLeft) {
-                        cursorX = (cursorX - step).coerceAtLeast(0f)
-                    }
-                    if (moveRight) {
-                        cursorX = (cursorX + step).coerceAtMost(maxW)
-                    }
-
-                    positionCursor()
-
-                    // Scroll only when pinned against the very top/bottom edge for 200ms
-                    if (atEdgeDir != 0) {
-                        edgeHoldMs += dtMs
-                        if (edgeHoldMs >= 200f) {
-                            val vScroll = (-atEdgeDir * 0.16f * speedMult) * dtScale
-                            dispatchMouseScroll(vScroll)
-                        }
-                    } else {
-                        edgeHoldMs = 0f
-                        if (fullscreenVideoView != null && nowMs - lastHoverTime >= 50L) {
-                            lastHoverTime = nowMs
-                            sendHoverMove(cursorX, cursorY)
-                        }
-                    }
-                }
-            } else {
+            // Watchdog for dropped ACTION_UP events on Bluetooth/IR remotes
+            if (sawDpadRepeat && nowMs - lastDpadRepeatMs > 300L) {
+                moveUp = false
+                moveDown = false
+                moveLeft = false
+                moveRight = false
                 holdTimeMs = 0f
                 edgeHoldMs = 0f
-            }
-
-            // Smooth momentum scroll for Channel/Page keys via native mouse wheel events
-            if (abs(smoothScrollRemaining) > 0.04f) {
-                keepRunning = true
-                val slice = smoothScrollRemaining * (0.3f * dtScale).coerceAtMost(0.6f)
-                smoothScrollRemaining -= slice
-                dispatchMouseScroll(slice)
-            } else {
-                smoothScrollRemaining = 0f
-            }
-
-            if (keepRunning) {
-                choreographer.postFrameCallback(this)
-            } else {
+                sawDpadRepeat = false
                 isLoopRunning = false
                 lastFrameNanos = 0L
+                onPointerSettled()
+                return
             }
+
+            val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+            val maxH = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+            val speedMult = when (pointerSpeedMode) {
+                0 -> 0.65f
+                2 -> 1.35f
+                else -> 1.0f
+            }
+
+            holdTimeMs += dtMs
+            val step = if (holdTimeMs < 140f) {
+                4.5f * speedMult * dtScale
+            } else {
+                val t = ((holdTimeMs - 140f) / 380f).coerceIn(0f, 1f)
+                val eased = t * t * (3f - 2f * t)
+                (4.5f + 13.5f * eased) * speedMult * dtScale
+            }
+
+            var atEdgeDir = 0
+            if (moveUp) {
+                cursorY = (cursorY - step).coerceAtLeast(0f)
+                if (fullscreenVideoView == null && cursorY <= 2f) atEdgeDir = -1
+            }
+            if (moveDown) {
+                cursorY = (cursorY + step).coerceAtMost(maxH)
+                if (fullscreenVideoView == null && cursorY >= maxH - 2f) atEdgeDir = 1
+            }
+            if (moveLeft) {
+                cursorX = (cursorX - step).coerceAtLeast(0f)
+            }
+            if (moveRight) {
+                cursorX = (cursorX + step).coerceAtMost(maxW)
+            }
+
+            positionCursor()
+
+            if (atEdgeDir != 0) {
+                edgeHoldMs += dtMs
+                // Discrete 48ms wheel ticks match Chromium's native smooth-scroll pipeline
+                if (edgeHoldMs >= 180f && nowMs - lastEdgeScrollMs >= 48L) {
+                    lastEdgeScrollMs = nowMs
+                    dispatchMouseScroll(-atEdgeDir * 0.85f * speedMult)
+                }
+            } else {
+                edgeHoldMs = 0f
+                if (fullscreenVideoView != null && nowMs - lastHoverTime >= 50L) {
+                    lastHoverTime = nowMs
+                    sendHoverMove(cursorX, cursorY)
+                }
+            }
+
+            choreographer.postFrameCallback(this)
         }
     }
 
@@ -311,17 +366,18 @@ class MainActivity : Activity() {
 
         choreographer = Choreographer.getInstance()
         prefs = getSharedPreferences("tv_prefs", Context.MODE_PRIVATE)
-        loadSavedSettings()
         detectDeviceTier()
+        loadSavedSettings()
+        initWifiLock()
 
         val initialTarget = prefs.getString("last_url", null)
             ?.takeIf { isValidWebUrl(it) && !isHomeUrl(it) }
             ?: homeUrl
         preResolveDnsAsync(initialTarget)
+        if (initialTarget != homeUrl) preResolveDnsAsync(homeUrl)
 
         rootLayout = FrameLayout(this)
 
-        // Inert focus trap so Android TV never highlights WebView links (like the top logo)
         focusSink = View(this).apply {
             isFocusable = true
             isFocusableInTouchMode = true
@@ -373,11 +429,17 @@ class MainActivity : Activity() {
         )
         setContentView(rootLayout)
 
+        rootLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            refreshTargetBounds()
+        }
+
         applyImmersiveMode()
         applyDimmer()
         initWebView()
+        registerNetworkMonitor()
 
         rootLayout.post {
+            refreshTargetBounds()
             cursorX = rootLayout.width / 2f
             cursorY = rootLayout.height / 2f
             positionCursor()
@@ -395,11 +457,78 @@ class MainActivity : Activity() {
         loadTargetUrl(initialTarget)
     }
 
+    private fun initWifiLock() {
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm.createWifiLock(mode, "PirateBotTV:WifiLock")?.apply {
+                setReferenceCounted(false)
+            }
+        } catch (_: Exception) {
+            wifiLock = null
+        }
+    }
+
+    private fun setWifiLockActive(active: Boolean) {
+        val lock = wifiLock ?: return
+        try {
+            if (active && !lock.isHeld) {
+                lock.acquire()
+            } else if (!active && lock.isHeld) {
+                lock.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun runBg(task: () -> Unit) {
         if (bgExecutor.isShutdown) return
         try {
             bgExecutor.execute(task)
         } catch (_: RejectedExecutionException) {
+        }
+    }
+
+    private fun isOnlineNow(): Boolean {
+        val cm = connectivityManager
+            ?: (getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager)
+            ?: return true
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun updateCacheMode(online: Boolean) {
+        if (isFinishing || isDestroyed || !::webView.isInitialized) return
+        webView.settings.cacheMode = if (online) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
+    }
+
+    private fun registerNetworkMonitor() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        connectivityManager = cm
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                handler.post { updateCacheMode(true) }
+            }
+
+            override fun onLost(network: Network) {
+                handler.post { updateCacheMode(isOnlineNow()) }
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (_: Exception) {
+            networkCallback = null
         }
     }
 
@@ -428,7 +557,7 @@ class MainActivity : Activity() {
         val host = Uri.parse(url).host ?: return
         runBg {
             try {
-                InetAddress.getByName(host)
+                InetAddress.getAllByName(host)
             } catch (_: Exception) {
             }
         }
@@ -438,6 +567,8 @@ class MainActivity : Activity() {
         homeUrl = prefs.getString("home_url", defaultHomeUrl) ?: defaultHomeUrl
         activeRootDomain = extractRootDomain(Uri.parse(homeUrl).host)
         adBlockEnabled = prefs.getBoolean("adblock", true)
+        blockThirdPartyCookies = prefs.getBoolean("block_3p_cookies", true)
+        ultraSmoothCss = prefs.getBoolean("ultra_smooth_css", isLowRam)
         pointerSpeedMode = prefs.getInt("pointer_speed", 1).coerceIn(0, 2)
         dimmerLevel = prefs.getInt("dimmer_level", 0).coerceIn(0, 3)
         warmFilter = prefs.getBoolean("warm_filter", false)
@@ -555,6 +686,10 @@ class MainActivity : Activity() {
     }
 
     private fun updateProgressBar(value: Int) {
+        if (fullscreenVideoView != null) {
+            progressBarView.visibility = View.GONE
+            return
+        }
         val p = value.coerceIn(0, 100)
         if (p in 1..99) {
             if (progressBarView.visibility != View.VISIBLE) {
@@ -567,18 +702,91 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun blockedResponse(): WebResourceResponse =
-        WebResourceResponse("text/plain", "utf-8", 204, "No Content", blockedHeaders, ByteArrayInputStream(emptyBytes))
+    private fun blockedResponse(): WebResourceResponse {
+        blockedCount.incrementAndGet()
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            204,
+            "No Content",
+            blockedHeaders,
+            ByteArrayInputStream(emptyBytes)
+        )
+    }
 
-    private fun isFastMediaPath(path: String): Boolean {
-        if (path.length < 4) return false
-        return path.endsWith(".ts", true) ||
-            path.endsWith(".m4s", true) ||
-            path.endsWith(".m3u8", true) ||
-            path.endsWith(".mp4", true) ||
-            path.endsWith(".webm", true) ||
-            path.endsWith(".vtt", true) ||
-            path.endsWith(".aac", true)
+    // Zero-allocation extension classifier: 1 = fast allow, -1 = block bloat, 0 = inspect path
+    private fun classifyPathExtension(path: String): Int {
+        val dot = path.lastIndexOf('.')
+        if (dot < 0 || dot < path.lastIndexOf('/')) return 0
+        val extLen = path.length - dot - 1
+        if (extLen !in 2..5) return 0
+        val start = dot + 1
+        return when (extLen) {
+            2 -> if (path.regionMatches(start, "ts", 0, 2, true)) 1 else 0
+            3 -> when {
+                path.regionMatches(start, "m4s", 0, 3, true) -> 1
+                path.regionMatches(start, "mp4", 0, 3, true) -> 1
+                path.regionMatches(start, "mpd", 0, 3, true) -> 1
+                path.regionMatches(start, "vtt", 0, 3, true) -> 1
+                path.regionMatches(start, "srt", 0, 3, true) -> 1
+                path.regionMatches(start, "aac", 0, 3, true) -> 1
+                path.regionMatches(start, "key", 0, 3, true) -> 1
+                path.regionMatches(start, "jpg", 0, 3, true) -> 1
+                path.regionMatches(start, "svg", 0, 3, true) -> 1
+                path.regionMatches(start, "ico", 0, 3, true) -> 1
+                path.regionMatches(start, "ttf", 0, 3, true) -> 1
+                path.regionMatches(start, "otf", 0, 3, true) -> 1
+                path.regionMatches(start, "png", 0, 3, true) && !path.contains("pixel", true) -> 1
+                path.regionMatches(start, "map", 0, 3, true) -> -1
+                else -> 0
+            }
+            4 -> when {
+                path.regionMatches(start, "m3u8", 0, 4, true) -> 1
+                path.regionMatches(start, "webm", 0, 4, true) -> 1
+                path.regionMatches(start, "webp", 0, 4, true) -> 1
+                path.regionMatches(start, "jpeg", 0, 4, true) -> 1
+                path.regionMatches(start, "avif", 0, 4, true) -> 1
+                path.regionMatches(start, "woff", 0, 4, true) -> 1
+                else -> 0
+            }
+            5 -> if (path.regionMatches(start, "woff2", 0, 5, true)) 1 else 0
+            else -> 0
+        }
+    }
+
+    private fun isBlockedPath(path: String): Boolean {
+        for (token in blockedPathTokens) {
+            if (path.contains(token, ignoreCase = true)) return true
+        }
+        return false
+    }
+
+    private fun stripTrackingParams(url: String): String {
+        if (url.indexOf('?') < 0) return url
+        return try {
+            val uri = Uri.parse(url)
+            val names = uri.queryParameterNames
+            if (names.isEmpty()) return url
+            var hasTracker = false
+            for (n in names) {
+                if (trackingParams.contains(n.lowercase())) {
+                    hasTracker = true
+                    break
+                }
+            }
+            if (!hasTracker) return url
+            val builder = uri.buildUpon().clearQuery()
+            for (n in names) {
+                if (!trackingParams.contains(n.lowercase())) {
+                    for (v in uri.getQueryParameters(n)) {
+                        builder.appendQueryParameter(n, v)
+                    }
+                }
+            }
+            builder.build().toString()
+        } catch (_: Exception) {
+            url
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -605,6 +813,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        webView.post { refreshTargetBounds() }
         focusSink.requestFocus()
 
         val settings = webView.settings
@@ -613,7 +822,11 @@ class MainActivity : Activity() {
         settings.mediaPlaybackRequiresUserGesture = false
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         settings.userAgentString = getUserAgent()
-        settings.cacheMode = WebSettings.LOAD_DEFAULT
+        settings.cacheMode = if (isOnlineNow()) {
+            WebSettings.LOAD_DEFAULT
+        } else {
+            WebSettings.LOAD_CACHE_ELSE_NETWORK
+        }
         settings.setSupportMultipleWindows(false)
         settings.javaScriptCanOpenWindowsAutomatically = false
         settings.loadsImagesAutomatically = true
@@ -632,7 +845,7 @@ class MainActivity : Activity() {
 
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
-        cookieManager.setAcceptThirdPartyCookies(webView, true)
+        cookieManager.setAcceptThirdPartyCookies(webView, !blockThirdPartyCookies)
 
         webView.webViewClient = object : WebViewClient() {
 
@@ -649,16 +862,14 @@ class MainActivity : Activity() {
                 }
 
                 val path = uri.path ?: return null
-                if (path.length <= 5 || isFastMediaPath(path)) return null
+                if (path.length <= 5) return null
 
-                val lp = path.lowercase()
-                if (lp.contains("/popunder") ||
-                    lp.contains("/pagead/") ||
-                    lp.contains("/ads.js") ||
-                    lp.contains("popads") ||
-                    lp.contains("/prebid") ||
-                    lp.contains("/doubleclick")
-                ) {
+                when (classifyPathExtension(path)) {
+                    1 -> return null
+                    -1 -> return blockedResponse()
+                }
+
+                if (isBlockedPath(path)) {
                     return blockedResponse()
                 }
                 return null
@@ -674,11 +885,26 @@ class MainActivity : Activity() {
                 if (scheme != "http" && scheme != "https") return true
 
                 val host = uri.host?.lowercase().orEmpty()
-                if (adBlockEnabled && isBlockedHostCached(host)) return true
+                if (adBlockEnabled && isBlockedHostCached(host)) {
+                    blockedCount.incrementAndGet()
+                    return true
+                }
                 if (!req.isForMainFrame) return false
-                if (isAllowedMainHost(host)) return false
+                if (!isAllowedMainHost(host)) return true
 
-                return true
+                val rawUrl = uri.toString()
+                val cleaned = stripTrackingParams(rawUrl)
+                if (cleaned != rawUrl) {
+                    view?.loadUrl(cleaned, privacyHeaders)
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                handler.removeCallbacks(prefetchRunnable)
+                if (isValidWebUrl(url)) preResolveDnsAsync(url!!)
             }
 
             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -751,13 +977,34 @@ class MainActivity : Activity() {
                 savePageVisit(view?.url, title)
             }
 
+            override fun onGeolocationPermissionsShowPrompt(
+                origin: String?,
+                callback: GeolocationPermissions.Callback?
+            ) {
+                callback?.invoke(origin, false, false)
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                if (request == null) return
+                val drmOnly = request.resources
+                    .filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }
+                    .toTypedArray()
+                if (drmOnly.isNotEmpty()) {
+                    request.grant(drmOnly)
+                } else {
+                    request.deny()
+                }
+            }
+
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                 if (fullscreenVideoView != null) {
                     callback?.onCustomViewHidden()
                     return
                 }
+                handler.removeCallbacks(prefetchRunnable)
                 if (isTypingMode) lockWebViewFocus()
                 clearHover()
+                progressBarView.visibility = View.GONE
                 fullscreenVideoView = view
                 fullscreenCallback = callback
                 webView.visibility = View.GONE
@@ -768,8 +1015,12 @@ class MainActivity : Activity() {
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
+                fullscreenVideoView?.post { refreshTargetBounds() }
                 focusSink.requestFocus()
                 applyImmersiveMode()
+                // Hide pointer faster in fullscreen so SurfaceFlinger promotes video to zero-copy HWC
+                handler.removeCallbacks(hideCursorRunnable)
+                handler.postDelayed(hideCursorRunnable, 3000L)
             }
 
             override fun onHideCustomView() {
@@ -785,14 +1036,14 @@ class MainActivity : Activity() {
     }
 
     private fun loadTargetUrl(rawUrl: String) {
-        val url = normalizeUrl(rawUrl)
+        val url = stripTrackingParams(normalizeUrl(rawUrl))
         val root = extractRootDomain(Uri.parse(url).host)
         if (root.isNotEmpty()) {
             activeRootDomain = root
             allowedRootDomains.add(root)
         }
         lastKnownUrl = url
-        webView.loadUrl(url)
+        webView.loadUrl(url, privacyHeaders)
     }
 
     private fun normalizeUrl(raw: String): String {
@@ -879,7 +1130,10 @@ class MainActivity : Activity() {
     private fun savePageVisit(url: String?, rawTitle: String?) {
         if (!isValidWebUrl(url)) return
         val safeUrl = url ?: return
-        prefs.edit().putString("last_url", safeUrl).apply()
+        if (safeUrl != lastPersistedUrl) {
+            lastPersistedUrl = safeUrl
+            prefs.edit().putString("last_url", safeUrl).apply()
+        }
 
         if (isHomeUrl(safeUrl)) return
 
@@ -915,16 +1169,18 @@ class MainActivity : Activity() {
 
     private fun isBlockedHostCached(host: String): Boolean {
         hostVerdictCache[host]?.let { return it }
-        var h = host.lowercase()
+        val lower = host.lowercase()
         var blocked = false
+        var start = 0
         while (true) {
-            if (blockedHosts.contains(h)) {
+            val candidate = if (start == 0) lower else lower.substring(start)
+            if (blockedHosts.contains(candidate)) {
                 blocked = true
                 break
             }
-            val dot = h.indexOf('.')
+            val dot = lower.indexOf('.', start)
             if (dot < 0) break
-            h = h.substring(dot + 1)
+            start = dot + 1
         }
         if (hostVerdictCache.size > 512) hostVerdictCache.clear()
         hostVerdictCache[host] = blocked
@@ -939,6 +1195,7 @@ class MainActivity : Activity() {
         fullscreenCallback?.onCustomViewHidden()
         fullscreenCallback = null
         webView.visibility = View.VISIBLE
+        webView.post { refreshTargetBounds() }
         focusSink.requestFocus()
         applyImmersiveMode()
     }
@@ -958,8 +1215,8 @@ class MainActivity : Activity() {
             else -> "contain"
         }
         val baseCss = "html,body,*{touch-action:manipulation!important;overflow-anchor:none!important}html,body{scroll-behavior:auto!important}"
-        val gpuCss = if (isLowRam) {
-            "*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important}"
+        val gpuCss = if (ultraSmoothCss) {
+            "*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important;text-shadow:none!important;box-shadow:none!important;transition-duration:0.01ms!important;transition-delay:0ms!important}img{filter:none!important}"
         } else {
             "*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}"
         }
@@ -977,43 +1234,122 @@ class MainActivity : Activity() {
                     document.head.appendChild(s);
                 }
                 s.textContent = '$baseCss$gpuCss$adCss video{object-fit:$fitCss!important}';
+                if (window._tvInitDone) return;
+                window._tvInitDone = true;
+
                 window.open = function() { return null; };
                 try {
                     navigator.sendBeacon = function() { return true; };
                     if (navigator.serviceWorker && navigator.serviceWorker.register) {
                         navigator.serviceWorker.register = function() { return Promise.reject(); };
                     }
+                    if (navigator.getBattery) {
+                        Object.defineProperty(navigator, 'getBattery', { value: undefined });
+                    }
+                    if (window.Notification && window.Notification.requestPermission) {
+                        window.Notification.requestPermission = function() { return Promise.resolve('denied'); };
+                    }
+                    window.RTCPeerConnection = undefined;
+                    window.webkitRTCPeerConnection = undefined;
                 } catch (e) {}
 
-                if (!window._tvFocusGuard) {
-                    window._tvFocusGuard = true;
-                    var isEditable = function(t) {
-                        return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
-                    };
-                    if (document.activeElement && !isEditable(document.activeElement) && document.activeElement.blur) {
-                        document.activeElement.blur();
-                    }
-                    document.addEventListener('focusin', function(e) {
-                        if (e.target && !isEditable(e.target) && e.target.blur) {
-                            e.target.blur();
-                        }
-                    }, true);
-                    document.addEventListener('keydown', function(e) {
-                        if (e.key === 'Enter' && !isEditable(e.target)) {
-                            e.preventDefault();
-                            e.stopPropagation();
-                        }
-                    }, true);
+                var isEditable = function(t) {
+                    return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+                };
+                if (document.activeElement && !isEditable(document.activeElement) && document.activeElement.blur) {
+                    document.activeElement.blur();
                 }
+                document.addEventListener('focusin', function(e) {
+                    if (e.target && !isEditable(e.target) && e.target.blur) {
+                        e.target.blur();
+                    }
+                }, true);
+                document.addEventListener('keydown', function(e) {
+                    if (e.key === 'Enter' && !isEditable(e.target)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                }, true);
+
+                var preMap = {};
+                var pfMap = {};
+                var pfCount = 0;
+
+                var preconnectOrigin = function(u) {
+                    if (!u) return;
+                    try {
+                        var o = new URL(u, location.href).origin;
+                        if (!o || o === 'null' || o === location.origin || preMap[o]) return;
+                        preMap[o] = 1;
+                        var l = document.createElement('link');
+                        l.rel = 'preconnect';
+                        l.href = o;
+                        document.head.appendChild(l);
+                    } catch (e) {}
+                };
+
+                window._tvPrefetch = function(rx, ry) {
+                    try {
+                        var v = document.querySelector('video');
+                        if (v && !v.paused && !v.ended) return;
+                        var el = document.elementFromPoint(window.innerWidth * rx, window.innerHeight * ry);
+                        if (!el || !el.closest) return;
+                        var a = el.closest('a[href]');
+                        if (!a) return;
+                        var u = new URL(a.href, location.href);
+                        if (u.origin !== location.origin || u.href === location.href) return;
+                        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+                        if (pfMap[u.href] || pfCount >= 15) return;
+                        pfMap[u.href] = 1;
+                        pfCount++;
+                        var l = document.createElement('link');
+                        l.rel = 'prefetch';
+                        l.as = 'document';
+                        l.href = u.href;
+                        document.head.appendChild(l);
+                    } catch (e) {}
+                };
+
+                var vObs = null;
+                if (window.IntersectionObserver) {
+                    vObs = new IntersectionObserver(function(entries) {
+                        for (var i = 0; i < entries.length; i++) {
+                            var vid = entries[i].target;
+                            if (!entries[i].isIntersecting && vid.muted && !vid.paused &&
+                                !document.fullscreenElement && !document.webkitFullscreenElement) {
+                                vid.pause();
+                            }
+                        }
+                    }, { threshold: 0.05 });
+                }
+
+                var watchVideo = function(v) {
+                    if (!v) return;
+                    preconnectOrigin(v.src || v.currentSrc);
+                    if (vObs && !v._tvObs) {
+                        v._tvObs = 1;
+                        vObs.observe(v);
+                    }
+                };
 
                 var cleanNode = function(root) {
                     if (!root || root.nodeType !== 1) return;
-                    if (root.tagName === 'IMG') {
+                    var tag = root.tagName;
+                    if (tag === 'IMG') {
                         root.loading = 'lazy';
                         root.decoding = 'async';
                         return;
                     }
-                    if (root.tagName === 'DIV' && root.parentNode === document.body) {
+                    if (tag === 'VIDEO') {
+                        watchVideo(root);
+                        return;
+                    }
+                    if (tag === 'SOURCE' || tag === 'IFRAME') {
+                        preconnectOrigin(root.src);
+                        return;
+                    }
+                    var isBodyOverlay = (root === document.body || root.parentNode === document.body);
+                    if (tag === 'DIV' && root.parentNode === document.body) {
                         var st = root.style;
                         if (st && st.position === 'fixed' && parseInt(st.zIndex || '0', 10) > 99999 && st.opacity === '0') {
                             root.remove();
@@ -1026,8 +1362,12 @@ class MainActivity : Activity() {
                             imgs[k].loading = 'lazy';
                             imgs[k].decoding = 'async';
                         }
+                        var vids = root.getElementsByTagName('video');
+                        for (var v = 0; v < vids.length; v++) watchVideo(vids[v]);
+                        var frames = root.getElementsByTagName('iframe');
+                        for (var f = 0; f < frames.length; f++) preconnectOrigin(frames[f].src);
                     }
-                    if (root.querySelectorAll) {
+                    if (isBodyOverlay && root.querySelectorAll) {
                         var btns = root.querySelectorAll('button,a');
                         for (var i = 0; i < btns.length; i++) {
                             var t = (btns[i].textContent || '').trim().toLowerCase();
@@ -1036,76 +1376,76 @@ class MainActivity : Activity() {
                     }
                 };
 
-                if (!window._tvObserver && document.body) {
+                if (document.body) {
                     var pending = [];
-                    var flushTimer = null;
+                    var flushHandle = null;
                     var sweep = function() {
-                        flushTimer = null;
+                        flushHandle = null;
                         if (document.fullscreenElement || document.webkitFullscreenElement) {
                             pending.length = 0;
                             return;
                         }
-                        var batch = pending.splice(0, 20);
-                        for (var b = 0; b < batch.length; b++) {
-                            cleanNode(batch[b]);
-                        }
+                        var batch = pending.splice(0, 16);
+                        for (var b = 0; b < batch.length; b++) cleanNode(batch[b]);
                         pending.length = 0;
                     };
                     cleanNode(document.body);
-                    window._tvObserver = new MutationObserver(function(mutations) {
+                    var obs = new MutationObserver(function(mutations) {
                         if (document.fullscreenElement || document.webkitFullscreenElement) return;
-                        for (var m = 0; m < mutations.length && pending.length < 25; m++) {
+                        for (var m = 0; m < mutations.length && pending.length < 20; m++) {
                             var added = mutations[m].addedNodes;
-                            for (var n = 0; n < added.length && pending.length < 25; n++) {
+                            for (var n = 0; n < added.length && pending.length < 20; n++) {
                                 if (added[n].nodeType === 1) pending.push(added[n]);
                             }
                         }
-                        if (pending.length > 0 && !flushTimer) {
-                            flushTimer = setTimeout(sweep, 1100);
+                        if (pending.length > 0 && !flushHandle) {
+                            if (window.requestIdleCallback) {
+                                flushHandle = window.requestIdleCallback(sweep, { timeout: 1200 });
+                            } else {
+                                flushHandle = setTimeout(sweep, 900);
+                            }
                         }
                     });
-                    window._tvObserver.observe(document.body, { childList: true, subtree: true });
+                    obs.observe(document.body, { childList: true, subtree: true });
                 }
 
-                if (!window._tvResumeHook) {
-                    window._tvResumeHook = true;
-                    var lastSave = 0;
-                    var savePos = function(force) {
-                        try {
-                            var now = Date.now();
-                            if (!force && now - lastSave < 15000) return;
-                            var v = document.querySelector('video');
-                            if (v && isFinite(v.duration) && v.duration > 120 && v.currentTime > 10) {
-                                lastSave = now;
-                                var key = 'tv_pos_' + location.pathname + location.search;
-                                if (v.currentTime >= v.duration - 30) {
-                                    localStorage.removeItem(key);
-                                } else {
-                                    localStorage.setItem(key, String(Math.floor(v.currentTime)));
-                                }
-                            }
-                        } catch (e) {}
-                    };
-                    var restorePos = function() {
-                        try {
-                            var v = document.querySelector('video');
-                            if (!v) return;
-                            if ($playbackSpeed !== 1.0) v.playbackRate = $playbackSpeed;
-                            if (v._tvRestored) return;
+                var lastSave = 0;
+                var savePos = function(force) {
+                    try {
+                        var now = Date.now();
+                        if (!force && now - lastSave < 15000) return;
+                        var v = document.querySelector('video');
+                        if (v && isFinite(v.duration) && v.duration > 120 && v.currentTime > 10) {
+                            lastSave = now;
                             var key = 'tv_pos_' + location.pathname + location.search;
-                            var saved = parseFloat(localStorage.getItem(key) || '0');
-                            if (saved > 10 && isFinite(v.duration) && saved < v.duration - 30) {
-                                v._tvRestored = true;
-                                v.currentTime = saved;
+                            if (v.currentTime >= v.duration - 30) {
+                                localStorage.removeItem(key);
+                            } else {
+                                localStorage.setItem(key, String(Math.floor(v.currentTime)));
                             }
-                        } catch (e) {}
-                    };
-                    document.addEventListener('loadedmetadata', restorePos, true);
-                    document.addEventListener('canplay', restorePos, true);
-                    document.addEventListener('pause', function() { savePos(true); }, true);
-                    document.addEventListener('ended', function() { savePos(true); }, true);
-                    setInterval(function() { savePos(false); }, 15000);
-                }
+                        }
+                    } catch (e) {}
+                };
+                var restorePos = function() {
+                    try {
+                        var v = document.querySelector('video');
+                        if (!v) return;
+                        watchVideo(v);
+                        if ($playbackSpeed !== 1.0) v.playbackRate = $playbackSpeed;
+                        if (v._tvRestored) return;
+                        var key = 'tv_pos_' + location.pathname + location.search;
+                        var saved = parseFloat(localStorage.getItem(key) || '0');
+                        if (saved > 10 && isFinite(v.duration) && saved < v.duration - 30) {
+                            v._tvRestored = true;
+                            v.currentTime = saved;
+                        }
+                    } catch (e) {}
+                };
+                document.addEventListener('loadedmetadata', restorePos, true);
+                document.addEventListener('canplay', restorePos, true);
+                document.addEventListener('pause', function() { savePos(true); }, true);
+                document.addEventListener('ended', function() { savePos(true); }, true);
+                setInterval(function() { savePos(false); }, 15000);
             })();
         """.trimIndent()
         runJs(js)
@@ -1157,7 +1497,7 @@ class MainActivity : Activity() {
         return "RAM free: ${availMb}/${totalMb} MB"
     }
 
-    // --- TV Control Hub & Submenus ---
+    // TV Control Hub & Submenus
 
     private fun showTvMenu() {
         if (isTypingMode) lockWebViewFocus()
@@ -1173,14 +1513,14 @@ class MainActivity : Activity() {
             "Watch History",
             "Favorites / Bookmarks",
             "Video Controls (Zoom / Speed / Skip)",
-            "Display & Pointer (Dimmer / Speed)",
+            "Display & Performance (Smooth UI / Dimmer / Speed)",
             sleepLabel,
-            "Sites & Browser (Custom URL / AdBlock / UA)",
+            "Sites & Privacy (Custom URL / AdBlock / Cookies / UA)",
             "Free RAM & Reload (${formatRamStatus()})",
             "Go to Home"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("TV Control Hub")
+            .setTitle("TV Control Hub (${blockedCount.get()} trackers blocked)")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showHistoryDialog()
@@ -1197,6 +1537,7 @@ class MainActivity : Activity() {
                     }
                     7 -> {
                         exitFullscreen()
+                        lastPersistedUrl = homeUrl
                         prefs.edit().putString("last_url", homeUrl).apply()
                         loadTargetUrl(homeUrl)
                     }
@@ -1222,6 +1563,7 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("Clear All") { _, _ ->
                 historyList.clear()
+                lastPersistedUrl = ""
                 lastSavedHistoryUrl = ""
                 lastSavedHistoryTitle = ""
                 prefs.edit().remove("watch_history").remove("last_url").apply()
@@ -1317,27 +1659,34 @@ class MainActivity : Activity() {
             else -> "Normal"
         }
         val items = arrayOf(
+            "Ultra Smooth UI Mode: ${if (ultraSmoothCss) "ON" else "OFF"}",
             "Night Dimmer: $dimText",
             "Warm Eye Filter: ${if (warmFilter) "ON" else "OFF"}",
             "Pointer Speed: $speedText"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Display & Pointer")
+            .setTitle("Display & Performance")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> {
+                        ultraSmoothCss = !ultraSmoothCss
+                        prefs.edit().putBoolean("ultra_smooth_css", ultraSmoothCss).apply()
+                        injectPageHelpers()
+                        showDisplayDialog()
+                    }
+                    1 -> {
                         dimmerLevel = (dimmerLevel + 1) % 4
                         prefs.edit().putInt("dimmer_level", dimmerLevel).apply()
                         applyDimmer()
                         showDisplayDialog()
                     }
-                    1 -> {
+                    2 -> {
                         warmFilter = !warmFilter
                         prefs.edit().putBoolean("warm_filter", warmFilter).apply()
                         applyDimmer()
                         showDisplayDialog()
                     }
-                    2 -> {
+                    3 -> {
                         pointerSpeedMode = (pointerSpeedMode + 1) % 3
                         prefs.edit().putInt("pointer_speed", pointerSpeedMode).apply()
                         showDisplayDialog()
@@ -1380,11 +1729,12 @@ class MainActivity : Activity() {
             "Saved Sites",
             "Set Current Page as Home",
             "Reset Home to PirateBot Default",
-            "Ad & Popup Blocker: ${if (adBlockEnabled) "ON" else "OFF"}",
+            "Ad & Tracker Blocker: ${if (adBlockEnabled) "ON" else "OFF"}",
+            "Block 3rd-Party Cookies: ${if (blockThirdPartyCookies) "ON" else "OFF"}",
             "Browser Mode (User-Agent): $uaName"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sites & Browser")
+            .setTitle("Sites & Privacy")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> showAddCustomSiteDialog()
@@ -1410,16 +1760,27 @@ class MainActivity : Activity() {
                         prefs.edit().putBoolean("adblock", adBlockEnabled).apply()
                         Toast.makeText(
                             this,
-                            "Ad-Blocker ${if (adBlockEnabled) "ON" else "OFF"} - reloading",
+                            "Tracker Blocker ${if (adBlockEnabled) "ON" else "OFF"}, reloading",
                             Toast.LENGTH_SHORT
                         ).show()
                         webView.reload()
                     }
                     5 -> {
+                        blockThirdPartyCookies = !blockThirdPartyCookies
+                        prefs.edit().putBoolean("block_3p_cookies", blockThirdPartyCookies).apply()
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, !blockThirdPartyCookies)
+                        Toast.makeText(
+                            this,
+                            "3rd-Party Cookies ${if (blockThirdPartyCookies) "BLOCKED" else "ALLOWED"}, reloading",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        webView.reload()
+                    }
+                    6 -> {
                         uaMode = (uaMode + 1) % 3
                         prefs.edit().putInt("ua_mode", uaMode).apply()
                         webView.settings.userAgentString = getUserAgent()
-                        Toast.makeText(this, "Switched mode - reloading", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "Switched mode, reloading", Toast.LENGTH_SHORT).show()
                         webView.reload()
                     }
                 }
@@ -1440,7 +1801,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Open & Save") { _, _ ->
                 val raw = input.text?.toString()?.trim().orEmpty()
                 if (raw.isNotEmpty()) {
-                    val fullUrl = normalizeUrl(raw)
+                    val fullUrl = stripTrackingParams(normalizeUrl(raw))
                     val host = Uri.parse(fullUrl).host ?: fullUrl
                     customSitesList.removeAll { it.second == fullUrl }
                     customSitesList.add(0, host to fullUrl)
@@ -1482,21 +1843,22 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // --- Hardware Pointer, Native Mouse Scroll, Hover & Instant Click Helpers ---
+    // Hardware Pointer, Native Compositor Scroll, Hover & Instant Click Helpers
+
+    private fun refreshTargetBounds() {
+        if (!::webView.isInitialized) return
+        val targetView = fullscreenVideoView ?: webView
+        rootLayout.getLocationInWindow(rootLoc)
+        targetView.getLocationInWindow(targetLoc)
+        targetOffsetX = (targetLoc[0] - rootLoc[0]).toFloat()
+        targetOffsetY = (targetLoc[1] - rootLoc[1]).toFloat()
+        targetMaxX = (targetView.width - 1).coerceAtLeast(0).toFloat()
+        targetMaxY = (targetView.height - 1).coerceAtLeast(0).toFloat()
+    }
 
     private fun positionCursor() {
         cursorView.translationX = cursorX - cursorView.pad
         cursorView.translationY = cursorY - cursorView.pad
-    }
-
-    private fun toLocalCoords(targetView: View, x: Float, y: Float): Pair<Float, Float> {
-        rootLayout.getLocationInWindow(rootLoc)
-        targetView.getLocationInWindow(targetLoc)
-        val maxX = (targetView.width - 1).coerceAtLeast(0).toFloat()
-        val maxY = (targetView.height - 1).coerceAtLeast(0).toFloat()
-        val lx = (x + rootLoc[0] - targetLoc[0]).coerceIn(0f, maxX)
-        val ly = (y + rootLoc[1] - targetLoc[1]).coerceIn(0f, maxY)
-        return lx to ly
     }
 
     private fun ensureMotionLoopRunning() {
@@ -1508,13 +1870,13 @@ class MainActivity : Activity() {
     }
 
     private fun stopMotionLoop(sendFinalHover: Boolean = true) {
+        handler.removeCallbacks(prefetchRunnable)
         moveUp = false
         moveDown = false
         moveLeft = false
         moveRight = false
         holdTimeMs = 0f
         edgeHoldMs = 0f
-        smoothScrollRemaining = 0f
         sawDpadRepeat = false
         if (isLoopRunning) {
             isLoopRunning = false
@@ -1526,9 +1888,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun onPointerSettled() {
+        val hideDelay = if (fullscreenVideoView != null) 3000L else 5000L
+        if (isCursorVisible) {
+            sendHoverMove(cursorX, cursorY)
+            if (fullscreenVideoView == null) {
+                handler.removeCallbacks(prefetchRunnable)
+                handler.postDelayed(prefetchRunnable, 280L)
+            }
+        }
+        handler.removeCallbacks(hideCursorRunnable)
+        handler.postDelayed(hideCursorRunnable, hideDelay)
+    }
+
     private fun dispatchHover(action: Int, x: Float, y: Float) {
         val targetView = fullscreenVideoView ?: webView
-        val (lx, ly) = toLocalCoords(targetView, x, y)
+        val lx = (x - targetOffsetX).coerceIn(0f, targetMaxX)
+        val ly = (y - targetOffsetY).coerceIn(0f, targetMaxY)
         val now = SystemClock.uptimeMillis()
         hoverCoords[0].x = lx
         hoverCoords[0].y = ly
@@ -1546,7 +1922,8 @@ class MainActivity : Activity() {
     private fun dispatchMouseScroll(vScroll: Float) {
         if (vScroll == 0f) return
         val targetView = fullscreenVideoView ?: webView
-        val (lx, ly) = toLocalCoords(targetView, cursorX, cursorY)
+        val lx = (cursorX - targetOffsetX).coerceIn(0f, targetMaxX)
+        val ly = (cursorY - targetOffsetY).coerceIn(0f, targetMaxY)
         val now = SystemClock.uptimeMillis()
         scrollCoords[0].x = lx
         scrollCoords[0].y = ly
@@ -1603,13 +1980,15 @@ class MainActivity : Activity() {
 
     private fun showCursor() {
         handler.removeCallbacks(hideCursorRunnable)
+        handler.removeCallbacks(prefetchRunnable)
         if (!isCursorVisible) {
             isCursorVisible = true
             cursorView.visibility = View.VISIBLE
             if (fullscreenVideoView != null) sendHoverMove(cursorX, cursorY)
         }
         positionCursor()
-        handler.postDelayed(hideCursorRunnable, 5000L)
+        val hideDelay = if (fullscreenVideoView != null) 3000L else 5000L
+        handler.postDelayed(hideCursorRunnable, hideDelay)
     }
 
     private fun hideVirtualCursorSilently() {
@@ -1674,17 +2053,18 @@ class MainActivity : Activity() {
             return true
         }
 
+        // Single clean wheel impulse so Chromium's native C++ compositor smooth-scrolls at 60fps
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining + 3.0f).coerceAtMost(10.0f)
-                ensureMotionLoopRunning()
+                handler.removeCallbacks(prefetchRunnable)
+                dispatchMouseScroll(4.2f)
             }
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining - 3.0f).coerceAtLeast(-10.0f)
-                ensureMotionLoopRunning()
+                handler.removeCallbacks(prefetchRunnable)
+                dispatchMouseScroll(-4.2f)
             }
             return true
         }
@@ -1714,6 +2094,7 @@ class MainActivity : Activity() {
                     return true
                 }
                 if (!isHomeUrl(webView.url)) {
+                    lastPersistedUrl = homeUrl
                     prefs.edit().putString("last_url", homeUrl).apply()
                     loadTargetUrl(homeUrl)
                     Toast.makeText(this, "Returning to Home", Toast.LENGTH_SHORT).show()
@@ -1781,8 +2162,7 @@ class MainActivity : Activity() {
                         holdTimeMs = 0f
                         edgeHoldMs = 0f
                         sawDpadRepeat = false
-                        if (isCursorVisible) sendHoverMove(cursorX, cursorY)
-                        handler.postDelayed(hideCursorRunnable, 5000L)
+                        onPointerSettled()
                     }
                 }
                 return true
@@ -1810,27 +2190,25 @@ class MainActivity : Activity() {
     }
 
     private fun simulateInstantClick(x: Float, y: Float) {
-        // Freeze any cursor drift or scroll momentum immediately on press
         stopMotionLoop(sendFinalHover = false)
 
         val targetView = fullscreenVideoView ?: webView
-        val (lx, ly) = toLocalCoords(targetView, x, y)
+        val lx = (x - targetOffsetX).coerceIn(0f, targetMaxX)
+        val ly = (y - targetOffsetY).coerceIn(0f, targetMaxY)
         val now = SystemClock.uptimeMillis()
         val downTime = now - 8L
 
-        // Tip-locked visual click pulse (pivot is at the exact arrow tip)
         handler.removeCallbacks(resetCursorPulseRunnable)
         cursorView.scaleX = 0.86f
         cursorView.scaleY = 0.86f
         handler.postDelayed(resetCursorPulseRunnable, 70L)
 
-        // Instant synchronous pinpoint tap (0px touch radius, 0ms wait)
         dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, lx, ly)
         dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, now, lx, ly)
 
         if (fullscreenVideoView == null) {
-            val w = (targetView.width.takeIf { it > 0 } ?: 1280).toFloat()
-            val h = (targetView.height.takeIf { it > 0 } ?: 720).toFloat()
+            val w = (targetMaxX + 1f).coerceAtLeast(1f)
+            val h = (targetMaxY + 1f).coerceAtLeast(1f)
             val rx = lx / w
             val ry = ly / h
             webView.evaluateJavascript(
@@ -1850,6 +2228,7 @@ class MainActivity : Activity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applyImmersiveMode()
+            refreshTargetBounds()
             if (!isTypingMode) focusSink.requestFocus()
         } else {
             stopMotionLoop(sendFinalHover = false)
@@ -1859,10 +2238,12 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         handler.removeCallbacks(resetCursorPulseRunnable)
+        handler.removeCallbacks(prefetchRunnable)
         cursorView.scaleX = 1f
         cursorView.scaleY = 1f
         stopMotionLoop(sendFinalHover = false)
         clearHover()
+        setWifiLockActive(false)
         savePageVisit(webView.url, webView.title)
         flushCookiesAsync()
         webView.onPause()
@@ -1873,6 +2254,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveMode()
+        setWifiLockActive(true)
         if (!isTypingMode) focusSink.requestFocus()
         webView.onResume()
         webView.resumeTimers()
@@ -1890,7 +2272,16 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         handler.removeCallbacks(resetCursorPulseRunnable)
         handler.removeCallbacks(hideCursorRunnable)
+        handler.removeCallbacks(prefetchRunnable)
         handler.removeCallbacks(sleepRunnable)
+        setWifiLockActive(false)
+        networkCallback?.let { cb ->
+            try {
+                connectivityManager?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {
+            }
+        }
+        networkCallback = null
         stopMotionLoop(sendFinalHover = false)
         clearHover()
         flushCookiesAsync()
@@ -1913,7 +2304,6 @@ class MainActivity : Activity() {
         val viewH = (34f * scale).roundToInt()
 
         init {
-            // Lock scale pivot to the exact tip of the arrow so pulsing never shifts aim
             pivotX = pad
             pivotY = pad
         }
