@@ -128,15 +128,19 @@ class MainActivity : Activity() {
     private var videoFitMode = 0     // 0 = contain, 1 = cover, 2 = fill
     private var playbackSpeed = 1.0f
 
-    // VSYNC-locked pointer and smooth scroll state
+    // VSYNC-locked 4-way pointer and native wheel scroll state
     private var cursorX = 640f
     private var cursorY = 360f
-    private var activeDirKey = 0
+    private var moveUp = false
+    private var moveDown = false
+    private var moveLeft = false
+    private var moveRight = false
     private var holdTimeMs = 0f
     private var edgeHoldMs = 0f
-    private var edgeScrollAccY = 0f
-    private var smoothScrollPx = 0f
-    private var pendingInnerScrollY = 0
+    private var lastDirKey = 0
+    private var lastReleaseMs = 0L
+    private var lastHoldTimeMs = 0f
+    private var smoothScrollRemaining = 0f // AXIS_VSCROLL units (+ up, - down)
     private var lastFrameNanos = 0L
     private var isLoopRunning = false
     private var isCursorVisible = true
@@ -144,8 +148,7 @@ class MainActivity : Activity() {
     private var lastHoverTime = 0L
     private var lastInnerScrollTime = 0L
     private var sawDpadRepeat = false
-    private var lastDpadEventMs = 0L
-    private var lastClickMs = 0L
+    private var lastDpadRepeatMs = 0L
     private var backLongPressHandled = false
     private var lastBackExitPress = 0L
     private var sleepEndTimeMs = 0L
@@ -159,6 +162,12 @@ class MainActivity : Activity() {
         }
     )
     private val hoverCoords = arrayOf(
+        MotionEvent.PointerCoords().apply {
+            pressure = 0f
+            size = 0f
+        }
+    )
+    private val scrollCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             pressure = 0f
             size = 0f
@@ -268,7 +277,6 @@ class MainActivity : Activity() {
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            // Cap dtMs to 24ms so a loading hitch never launches the cursor across the screen
             val dtMs = if (lastFrameNanos == 0L) {
                 16.67f
             } else {
@@ -279,14 +287,16 @@ class MainActivity : Activity() {
 
             var keepRunning = false
 
-            if (activeDirKey != 0) {
+            if (moveUp || moveDown || moveLeft || moveRight) {
                 val nowMs = SystemClock.uptimeMillis()
-                // Only stop on silence AFTER repeats were actively flowing (never cut off before Android's 500ms repeat start)
-                if (sawDpadRepeat && nowMs - lastDpadEventMs > 750L) {
-                    activeDirKey = 0
+                // Only stop on silence if a real repeat stream was already running and dropped out
+                if (sawDpadRepeat && nowMs - lastDpadRepeatMs > 800L) {
+                    moveUp = false
+                    moveDown = false
+                    moveLeft = false
+                    moveRight = false
                     holdTimeMs = 0f
                     edgeHoldMs = 0f
-                    edgeScrollAccY = 0f
                     sawDpadRepeat = false
                     onPointerSettled()
                 } else {
@@ -298,45 +308,38 @@ class MainActivity : Activity() {
                     val screenScale = (maxW / 1280f).coerceIn(0.75f, 2.0f)
                     val speedMult = getPointerSpeedMultiplier()
 
-                    // Immediate smooth glide from frame 1: crisp for short taps, fast for long holds
-                    val t = (holdTimeMs / 380f).coerceIn(0f, 1f)
+                    val t = (holdTimeMs / 340f).coerceIn(0f, 1f)
                     val eased = t * t * (3f - 2f * t)
-                    val step = (5.2f + 15.8f * eased) * speedMult * screenScale * dtScale
+                    val step = (5.5f + 16.5f * eased) * speedMult * screenScale * dtScale
 
+                    val edgeZone = (maxH * 0.04f).coerceAtLeast(16f)
                     var atEdgeDir = 0
-                    when (activeDirKey) {
-                        KeyEvent.KEYCODE_DPAD_UP -> {
-                            cursorY = (cursorY - step).coerceAtLeast(0f)
-                            if (fullscreenVideoView == null && cursorY <= 6f) atEdgeDir = -1
-                        }
-                        KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            cursorY = (cursorY + step).coerceAtMost(maxH)
-                            if (fullscreenVideoView == null && cursorY >= maxH - 6f) atEdgeDir = 1
-                        }
-                        KeyEvent.KEYCODE_DPAD_LEFT -> {
-                            cursorX = (cursorX - step).coerceAtLeast(0f)
-                        }
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            cursorX = (cursorX + step).coerceAtMost(maxW)
-                        }
+                    if (moveUp) {
+                        cursorY = (cursorY - step).coerceAtLeast(0f)
+                        if (fullscreenVideoView == null && cursorY <= edgeZone) atEdgeDir = -1
+                    }
+                    if (moveDown) {
+                        cursorY = (cursorY + step).coerceAtMost(maxH)
+                        if (fullscreenVideoView == null && cursorY >= maxH - edgeZone) atEdgeDir = 1
+                    }
+                    if (moveLeft) {
+                        cursorX = (cursorX - step).coerceAtLeast(0f)
+                    }
+                    if (moveRight) {
+                        cursorX = (cursorX + step).coerceAtMost(maxW)
                     }
 
                     positionCursor()
 
-                    // Smooth continuous scrolling at top/bottom edge
+                    // Native Chromium compositor mouse-wheel scrolling at top/bottom edge
                     if (atEdgeDir != 0) {
                         edgeHoldMs += dtMs
-                        if (edgeHoldMs >= 70f) {
-                            edgeScrollAccY += (atEdgeDir * 24f * speedMult * screenScale) * dtScale
-                            val dy = edgeScrollAccY.toInt()
-                            if (dy != 0) {
-                                edgeScrollAccY -= dy
-                                scrollPage(dy)
-                            }
+                        if (edgeHoldMs >= 80f) {
+                            val vScroll = (-atEdgeDir * 0.24f * speedMult) * dtScale
+                            dispatchMouseScroll(vScroll)
                         }
                     } else {
                         edgeHoldMs = 0f
-                        edgeScrollAccY = 0f
                         if (fullscreenVideoView != null && nowMs - lastHoverTime >= 50L) {
                             lastHoverTime = nowMs
                             sendHoverMove(cursorX, cursorY)
@@ -346,30 +349,16 @@ class MainActivity : Activity() {
             } else {
                 holdTimeMs = 0f
                 edgeHoldMs = 0f
-                edgeScrollAccY = 0f
             }
 
-            // Smooth momentum scroll for Channel Up/Down & Page Up/Down
-            if (abs(smoothScrollPx) > 1.5f) {
+            // Smooth native wheel momentum for Channel Up/Down & Page Up/Down
+            if (abs(smoothScrollRemaining) > 0.04f) {
                 keepRunning = true
-                val slice = smoothScrollPx * (0.28f * dtScale).coerceAtMost(0.55f)
-                val stepInt = slice.roundToInt().let {
-                    if (it == 0) if (smoothScrollPx > 0f) 1 else -1 else it
-                }
-                smoothScrollPx -= stepInt
-                scrollPage(stepInt)
+                val slice = smoothScrollRemaining * (0.3f * dtScale).coerceAtMost(0.6f)
+                smoothScrollRemaining -= slice
+                dispatchMouseScroll(slice)
             } else {
-                smoothScrollPx = 0f
-            }
-
-            // Flush any accumulated inner-panel scroll smoothly
-            if (pendingInnerScrollY != 0) {
-                val nowMs = SystemClock.uptimeMillis()
-                if (nowMs - lastInnerScrollTime >= 32L) {
-                    flushInnerScroll(nowMs)
-                } else {
-                    keepRunning = true
-                }
+                smoothScrollRemaining = 0f
             }
 
             if (keepRunning) {
@@ -944,8 +933,7 @@ class MainActivity : Activity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                smoothScrollPx = 0f
-                pendingInnerScrollY = 0
+                smoothScrollRemaining = 0f
                 handler.removeCallbacks(delayedCleanupRunnable)
                 if (isValidWebUrl(url)) preResolveDnsAsync(url!!)
             }
@@ -1918,7 +1906,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // Hardware Pointer, Direct Compositor Scroll, Hover & Clean Tap Helpers
+    // Hardware Pointer, Native Wheel Scroll, Hover & Clean Tap Helpers
 
     private fun clampX(targetView: View, x: Float): Float {
         val w = targetView.width.takeIf { it > 0 } ?: rootLayout.width.takeIf { it > 0 } ?: 1280
@@ -1944,12 +1932,13 @@ class MainActivity : Activity() {
     }
 
     private fun stopMotionLoop(sendFinalHover: Boolean = true) {
-        activeDirKey = 0
+        moveUp = false
+        moveDown = false
+        moveLeft = false
+        moveRight = false
         holdTimeMs = 0f
         edgeHoldMs = 0f
-        edgeScrollAccY = 0f
-        smoothScrollPx = 0f
-        pendingInnerScrollY = 0
+        smoothScrollRemaining = 0f
         sawDpadRepeat = false
         if (isLoopRunning) {
             isLoopRunning = false
@@ -1970,35 +1959,40 @@ class MainActivity : Activity() {
         handler.postDelayed(hideCursorRunnable, hideDelay)
     }
 
-    private fun scrollPage(deltaY: Int) {
-        if (fullscreenVideoView != null || deltaY == 0) return
-        val prevY = webView.scrollY
-        webView.scrollBy(0, deltaY)
-        if (webView.scrollY == prevY) {
-            // Accumulate scroll delta for inner drawers (Live TV channels / episode lists) without dropping frames
-            pendingInnerScrollY += deltaY
-            val now = SystemClock.uptimeMillis()
-            if (now - lastInnerScrollTime >= 32L) {
-                flushInnerScroll(now)
-            }
-        } else {
-            pendingInnerScrollY = 0
-        }
-    }
-
-    private fun flushInnerScroll(nowMs: Long) {
-        val dy = pendingInnerScrollY
-        if (dy == 0) return
-        pendingInnerScrollY = 0
-        lastInnerScrollTime = nowMs
-        val w = (webView.width.takeIf { it > 0 } ?: rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-        val h = (webView.height.takeIf { it > 0 } ?: rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-        val rx = clampX(webView, cursorX) / w
-        val ry = clampY(webView, cursorY) / h
-        val jsDelta = (dy * 1.4f).roundToInt()
-        runJs(
-            "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight+4){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
+    private fun dispatchMouseScroll(vScroll: Float) {
+        if (vScroll == 0f) return
+        val targetView = fullscreenVideoView ?: webView
+        val lx = clampX(targetView, cursorX)
+        val ly = clampY(targetView, cursorY)
+        val now = SystemClock.uptimeMillis()
+        scrollCoords[0].x = lx
+        scrollCoords[0].y = ly
+        scrollCoords[0].setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll)
+        val event = MotionEvent.obtain(
+            now, now, MotionEvent.ACTION_SCROLL, 1, hoverProps, scrollCoords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
         )
+        val handled = try {
+            targetView.dispatchGenericMotionEvent(event)
+        } finally {
+            event.recycle()
+        }
+        if (!handled && fullscreenVideoView == null) {
+            val deltaY = (-vScroll * 64f).roundToInt()
+            val prevY = webView.scrollY
+            webView.scrollBy(0, deltaY)
+            if (webView.scrollY == prevY && now - lastInnerScrollTime >= 48L) {
+                lastInnerScrollTime = now
+                val w = (webView.width.takeIf { it > 0 } ?: rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+                val h = (webView.height.takeIf { it > 0 } ?: rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+                val rx = lx / w
+                val ry = ly / h
+                val jsDelta = deltaY * 2
+                runJs(
+                    "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body&&e!==document.documentElement){var oy=getComputedStyle(e).overflowY;if((oy==='auto'||oy==='scroll'||oy==='overlay')&&e.scrollHeight>e.clientHeight+4){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
+                )
+            }
+        }
     }
 
     private fun dispatchHover(action: Int, x: Float, y: Float) {
@@ -2132,14 +2126,14 @@ class MainActivity : Activity() {
 
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollPx = (smoothScrollPx - 420f).coerceAtLeast(-1600f)
+                smoothScrollRemaining = (smoothScrollRemaining + 3.5f).coerceAtMost(12.0f)
                 ensureMotionLoopRunning()
             }
             return true
         }
         if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollPx = (smoothScrollPx + 420f).coerceAtMost(1600f)
+                smoothScrollRemaining = (smoothScrollRemaining - 3.5f).coerceAtLeast(-12.0f)
                 ensureMotionLoopRunning()
             }
             return true
@@ -2221,33 +2215,39 @@ class MainActivity : Activity() {
                 if (isTypingMode) lockWebViewFocus()
                 val nowMs = SystemClock.uptimeMillis()
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    lastDpadEventMs = nowMs
-                    if (event.repeatCount == 0) {
-                        activeDirKey = keyCode
-                        holdTimeMs = 0f
-                        edgeHoldMs = 0f
-                        edgeScrollAccY = 0f
-                        sawDpadRepeat = false
-                        showCursor()
-                        ensureMotionLoopRunning()
-                    } else if (nowMs - lastClickMs > 250L) {
+                    if (event.repeatCount > 0) {
                         sawDpadRepeat = true
-                        if (activeDirKey != keyCode) {
-                            activeDirKey = keyCode
-                            holdTimeMs = 150f
-                            edgeHoldMs = 0f
-                            edgeScrollAccY = 0f
+                        lastDpadRepeatMs = nowMs
+                    } else if (!moveUp && !moveDown && !moveLeft && !moveRight) {
+                        // Carry momentum if same arrow is pressed again quickly (rapid taps / IR pulses)
+                        holdTimeMs = if (keyCode == lastDirKey && nowMs - lastReleaseMs < 240L) {
+                            (lastHoldTimeMs + 90f).coerceAtMost(340f)
+                        } else {
+                            0f
                         }
-                        showCursor()
-                        ensureMotionLoopRunning()
+                        edgeHoldMs = 0f
                     }
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = true
+                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = true
+                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = true
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = true
+                    }
+                    showCursor()
+                    ensureMotionLoopRunning()
                 } else if (event.action == KeyEvent.ACTION_UP) {
-                    val canceled = (event.flags and KeyEvent.FLAG_CANCELED) != 0
-                    if (canceled || activeDirKey == keyCode) {
-                        activeDirKey = 0
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = false
+                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = false
+                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = false
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = false
+                    }
+                    if (!moveUp && !moveDown && !moveLeft && !moveRight) {
+                        lastDirKey = keyCode
+                        lastReleaseMs = nowMs
+                        lastHoldTimeMs = holdTimeMs
                         holdTimeMs = 0f
                         edgeHoldMs = 0f
-                        edgeScrollAccY = 0f
                         sawDpadRepeat = false
                         onPointerSettled()
                     }
@@ -2284,7 +2284,6 @@ class MainActivity : Activity() {
     }
 
     private fun simulateTapClick(x: Float, y: Float) {
-        lastClickMs = SystemClock.uptimeMillis()
         stopMotionLoop(sendFinalHover = false)
 
         pendingClickUp?.let {
