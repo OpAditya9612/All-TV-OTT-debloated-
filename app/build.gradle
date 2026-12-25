@@ -11,8 +11,8 @@ android {
         applicationId "com.lightweight.tvbrowser"
         minSdk 26
         targetSdk 34
-        versionCode 14
-        versionName "7.1"
+        versionCode 15
+        versionName "7.2"
         resourceConfigurations += ["en"]
     }
 
