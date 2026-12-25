@@ -10,8 +10,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Checkout Code
+    - name: Checkout Latest Code
       uses: actions/checkout@v4
+      with:
+        clean: true
 
     - name: Set up JDK 17
       uses: actions/setup-java@v5
@@ -30,10 +32,13 @@ jobs:
         yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
         "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
-    - name: Build Optimized Release APK
+    - name: Build Clean Release APK From Scratch
       run: |
         unset ANDROID_SDK_ROOT
         export ANDROID_HOME="/usr/local/lib/android/sdk"
+
+        echo "Building commit: $(git rev-parse --short HEAD)"
+        grep -E "versionCode|versionName" app/build.gradle || true
 
         cat << 'EOF' > settings.gradle
         pluginManagement {
@@ -57,13 +62,15 @@ jobs:
         cat << 'EOF' > gradle.properties
         android.enableR8.fullMode=true
         android.nonTransitiveRClass=true
+        org.gradle.caching=false
         EOF
 
-        /tmp/gradle-8.7/bin/gradle assembleRelease --no-daemon
-        ls -lh app/build/outputs/apk/release/app-release.apk
+        /tmp/gradle-8.7/bin/gradle clean assembleRelease --rerun-tasks --no-daemon
+        cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/piratebot-tv-v7.3.apk
+        ls -lh app/build/outputs/apk/release/piratebot-tv-v7.3.apk
 
-    - name: Upload APK Artifact
+    - name: Upload Clean APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: piratebot-tv-release-apk
-        path: app/build/outputs/apk/release/app-release.apk
+        name: piratebot-tv-v7.3-build-${{ github.run_number }}
+        path: app/build/outputs/apk/release/piratebot-tv-v7.3.apk
